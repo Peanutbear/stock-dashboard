@@ -1,0 +1,109 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-accent: #4c8dff;
+  --color-line: #1e2b3c;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background:
+    radial-gradient(1200px 600px at 15% -10%, rgba(76, 141, 255, 0.14), transparent 60%),
+    radial-gradient(900px 500px at 90% 0%, rgba(242, 84, 75, 0.08), transparent 55%),
+    #06090f;
+  color: #e6edf7;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: #24344a;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.md-body {
+  font-size: 14px;
+  line-height: 1.85;
+  color: #d7e0ee;
+}
+.md-body h2 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+  margin: 20px 0 8px;
+  padding-left: 10px;
+  border-left: 3px solid var(--color-accent);
+}
+.md-body h2:first-child {
+  margin-top: 0;
+}
+.md-body h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+  margin: 14px 0 6px;
+}
+.md-body p {
+  margin: 8px 0;
+}
+.md-body ul,
+.md-body ol {
+  margin: 8px 0 8px 20px;
+}
+.md-body ul {
+  list-style: disc;
+}
+.md-body ol {
+  list-style: decimal;
+}
+.md-body li {
+  margin: 4px 0;
+}
+.md-body strong {
+  color: #fff;
+  font-weight: 600;
+}
+.md-body blockquote {
+  border-left: 2px solid #2a3b52;
+  padding-left: 12px;
+  color: #8c9cb5;
+  margin: 12px 0;
+}
+.md-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.md-body th,
+.md-body td {
+  border: 1px solid var(--color-line);
+  padding: 6px 10px;
+  text-align: left;
+}
+.md-body th {
+  background: #111a25;
+}
+.md-body code {
+  background: #111a25;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+}
