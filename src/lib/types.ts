@@ -114,6 +114,50 @@ export type EtfSharesDto = {
   notes: string[];
 };
 
+export type NationalTeamFreq = "month" | "week";
+
+export type NationalTeamSeriesPoint = {
+  /** 期间标识：月线为 2026-11，周线为 2026-W48 */
+  period: string;
+  /** 图表展示标签：月线为 2026-11，周线为期末日期 MM-DD */
+  label: string;
+  /** 该期最后一个有份额数据的交易日 */
+  date: string;
+  /** 期末机构持仓市值（元 = Σ份额 × 机构持有比例 × 收盘价，沪市口径） */
+  institutionValue: number | null;
+  /** 较上期机构持仓市值变化（元） */
+  institutionChange: number | null;
+  /** 期末国家队持仓估算市值（元 = 机构持仓 × 假设比例） */
+  estimatedValue: number | null;
+  /** 较上期国家队估算市值变化（元） */
+  valueChange: number | null;
+  /** 期末国家队持仓估算份额（份） */
+  estimatedShares: number | null;
+  /** 较上期期末估算份额变化（份） */
+  sharesChange: number | null;
+  /** 该期参与计算的沪市 ETF 数量 */
+  coveredEtfs: number;
+};
+
+export type NationalTeamSeriesDto = {
+  freq: NationalTeamFreq;
+  asOfDate: string | null;
+  ratioAssumption: number;
+  /** 最新期末机构持仓市值（元，仅沪市口径） */
+  institutionValue: number | null;
+  /** 最新一期机构持仓较上期变化（元） */
+  institutionLatestChange: number | null;
+  /** 最新期末国家队持仓估算市值（元） */
+  estimatedValue: number | null;
+  /** 最新一期国家队估算较上期变化（元） */
+  latestChange: number | null;
+  /** 累计变化窗口：月线为近3月，周线为近4周 */
+  changeWindow: { label: string; value: number | null };
+  coveredEtfs: number;
+  points: NationalTeamSeriesPoint[];
+  notes: string[];
+};
+
 export type FuturesProduct = "IF" | "IH" | "IC" | "IM";
 
 export type FuturesProductSlice = {

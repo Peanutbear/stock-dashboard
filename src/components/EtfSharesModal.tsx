@@ -34,9 +34,9 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
 
   useEffect(() => {
     if (!open) return;
-    if (data || loading || error) return;
+    // 每次打开都重新拉取，避免展示旧口径的缓存数据
     void load();
-  }, [open, data, loading, error, load]);
+  }, [open, load]);
 
   useEffect(() => {
     if (!open) return;
@@ -64,7 +64,12 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
     : baseRatio;
   const estValue = estimate ? estimate.institutionValue * adjustedRatio : null;
   const estShares = estimate ? estimate.institutionShares * adjustedRatio : null;
-  const shareOfPool = estimate && estimate.totalValue > 0 && estValue !== null ? estValue / estimate.totalValue : null;
+  // 占比基准 = 沪市池市值（估算口径仅沪市 ETF，与「大资金持仓」页一致）
+  const shPoolValue =
+    data?.items.reduce((acc, item) => (item.market === "SH" && item.latestValue !== null ? acc + (item.latestValue ?? 0) : acc), 0) ?? 0;
+  const poolCount = data?.items.length ?? 0;
+  const shCount = data?.items.filter((item) => item.market === "SH").length ?? 0;
+  const shareOfPool = estimate && shPoolValue > 0 && estValue !== null ? estValue / shPoolValue : null;
   const triggeredValue = signal
     ? signal.items.filter((item) => item.score > 0).reduce((acc, item) => acc + Math.max(0, item.weight), 0)
     : 0;
@@ -79,7 +84,7 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
           <div>
             <h3 className="text-base font-semibold text-white">宽基 ETF 份额申赎 · 国家队持仓估算</h3>
             <p className="mt-1 text-[11px] text-muted">
-              沪市份额为交易所日频数据，深市仅最新快照；国家队持仓为带假设的估算值，可叠加 ETF 分时加权信号校正
+              沪市份额为交易所日频数据，深市仅最新快照；国家队估算与「大资金持仓」页同口径（沪市 {shCount} 只、统一快照日）
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -136,11 +141,11 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
                     tone="accent"
                   />
                   <Stat label="估算持有份额" value={`${fmtYi(estShares)} 亿份`} sub="按假设比例折算" />
-                  <Stat label="宽基 ETF 池总市值" value={`${fmtYi(estimate.totalValue)} 亿元`} sub="17 只宽基 ETF" />
+                  <Stat label="宽基 ETF 池总市值" value={`${fmtYi(estimate.totalValue)} 亿元`} sub={`${poolCount} 只宽基 ETF（估算口径：沪市 ${shCount} 只）`} />
                   <Stat
                     label="机构持有市值（季报口径）"
                     value={`${fmtYi(estimate.institutionValue)} 亿元`}
-                    sub={`占全池 ${fmtPct(estimate.institutionValue / (estimate.totalValue || 1))}`}
+                    sub={`占沪市池 ${fmtPct(shPoolValue > 0 ? estimate.institutionValue / shPoolValue : null)}`}
                   />
                 </div>
 
@@ -201,7 +206,7 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
                       <span className="ml-2 text-[11px]">（可拖动调整，估算结果实时变化）</span>
                     </div>
                     <span className="text-[11px] text-muted">
-                      估算值占全池市值 {shareOfPool === null ? "—" : `${(shareOfPool * 100).toFixed(1)}%`}
+                    估算值占沪市池市值 {shareOfPool === null ? "—" : `${(shareOfPool * 100).toFixed(1)}%`}
                     </span>
                   </div>
                   <input
@@ -231,7 +236,7 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
               <section>
                 <div className="mb-2 flex items-center justify-between">
                   <h4 className="text-sm font-semibold text-white">二、ETF 分时密集大单信号</h4>
-                  <span className="text-[11px] text-muted">17 只宽基 ETF · 按最新规模加权</span>
+                  <span className="text-[11px] text-muted">{poolCount} 只宽基 ETF · 按最新规模加权</span>
                 </div>
                 {signal ? (
                   <>
@@ -314,8 +319,8 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
                 <h4 className="mb-2 text-sm font-semibold text-white">三、计算逻辑</h4>
                 <div className="space-y-2 rounded-lg border border-line/70 bg-ink-900/60 px-4 py-3 text-[12px] leading-relaxed text-slate-300">
                   <div className="rounded border border-line/60 bg-ink-800/70 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-200">
-                    <div>估算国家队持仓份额 = Σ（ETF 总份额 × 机构持有比例 × 国家队占机构比例）</div>
-                    <div>估算国家队持仓市值 = 估算份额 × 最新收盘价</div>
+                    <div>估算国家队持仓份额 = Σ（沪市 ETF 份额 × 机构持有比例 × 国家队占机构比例）</div>
+                    <div>估算国家队持仓市值 = 估算份额 × 统一快照日收盘价（与「大资金持仓」页一致）</div>
                     <div>单日净申购份额 = 今日总份额 − 昨日总份额</div>
                     <div>单日净申购金额 ≈ 净申购份额 × 当日收盘价</div>
                     <div>单只ETF强度 = min(1, 该 ETF 密集分钟数 / 6)</div>
@@ -327,7 +332,7 @@ export function EtfSharesModal({ open, onClose }: { open: boolean; onClose: () =
                     <li>深市 ETF：交易所仅提供最新一日份额（`dqgm`，万份），无法回溯，因此近 5/20 日净申购显示为 —。</li>
                     <li>机构持有比例：取自天天基金“持有人结构”，为季报口径（约滞后一个季度），代表全部机构投资者，不区分汇金、险资、券商。</li>
                     <li>“国家队占机构比例”没有公开数据可精确验证，因此做成可调假设，默认 50%，并同时给出 30%/50%/70% 三档情景。</li>
-                    <li>ETF 分时信号覆盖宽基池 17 只，按最新规模加权；默认纳入估算，可手动关闭；全部未触发时按基准比例，不做调整。</li>
+                    <li>ETF 分时信号覆盖宽基池 {poolCount} 只，按最新规模加权；默认纳入估算，可手动关闭；全部未触发时按基准比例，不做调整。</li>
                   </ol>
                   <div className="text-[11px] text-muted">
                     近 20 日沪市 ETF 净申购合计：

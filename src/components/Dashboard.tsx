@@ -9,8 +9,9 @@ import CapitalFlowTab from "@/components/tabs/CapitalFlowTab";
 import ChipShapeTab from "@/components/tabs/ChipShapeTab";
 import EtfFlowTab from "@/components/tabs/EtfFlowTab";
 import FuturesTab from "@/components/tabs/FuturesTab";
+import NationalTeamTab from "@/components/tabs/NationalTeamTab";
 
-type TabId = "etf" | "capital" | "agent" | "chip" | "futures";
+type TabId = "etf" | "capital" | "agent" | "chip" | "futures" | "national";
 
 const TABS: { id: TabId; index: string; label: string; hint: string; desc: string }[] = [
   { id: "etf", index: "01", label: "宽基ETF资金流", hint: "可按ETF下钻", desc: "主要宽基ETF资金流一览，支持下钻查看单只 ETF 的每日净流入" },
@@ -18,6 +19,7 @@ const TABS: { id: TabId; index: string; label: string; hint: string; desc: strin
   { id: "agent", index: "03", label: "Agent 分析", hint: "DeepSeek", desc: "结合真实行情、资金与自算筹码，由模型给出结论与建议" },
   { id: "chip", index: "04", label: "自算筹码", hint: "候选池诊断", desc: "手动维护候选池，按日K自算筹码分布、成本位置与健康分" },
   { id: "futures", index: "05", label: "股指期货持仓", hint: "中信 / 国泰君安", desc: "中金所会员持有多空排名，重点关注中信期货与国泰君安" },
+  { id: "national", index: "06", label: "大资金持仓", hint: "月度变化", desc: "按月末份额逐月估算大资金（机构+国家队口径）持仓市值变化，柱状图看增减、折线图看走势" },
 ];
 
 function StatusDot({ ok, label }: { ok?: boolean; label: string }) {
@@ -178,6 +180,9 @@ export default function Dashboard() {
           </section>
           <section className={active === "futures" ? "" : "hidden"}>
             {visited.includes("futures") ? <FuturesTab /> : null}
+          </section>
+          <section className={active === "national" ? "" : "hidden"}>
+            {visited.includes("national") ? <NationalTeamTab /> : null}
           </section>
         </main>
 

@@ -9,6 +9,9 @@ import type {
   EtfSharesDto,
   IntradaySignal,
   NationalTeamEstimate,
+  NationalTeamFreq,
+  NationalTeamSeriesDto,
+  NationalTeamSeriesPoint,
 } from "./types";
 
 const UA =
@@ -326,7 +329,7 @@ export async function loadEtfShares(): Promise<EtfSharesDto> {
         lastClose: data.points.at(-1)?.close ?? null,
       };
     }),
-    mapLimit(BROAD_ETFS, 2, (etf) => withRetry(() => fetchHolderRatio(etf.thscode.slice(0, 6)))),
+    mapLimit(BROAD_ETFS, 1, (etf) => withRetry(() => fetchHolderRatio(etf.thscode.slice(0, 6)), 3, 500)),
     mapLimit(BROAD_ETFS, 3, (etf) =>
       etf.thscode.endsWith(".SZ")
         ? withRetry(() => fetchSzseShares(etf.thscode.slice(0, 6)))
@@ -415,19 +418,16 @@ export async function loadEtfShares(): Promise<EtfSharesDto> {
     };
   });
 
-  let totalValue = 0;
-  let institutionValue = 0;
-  let institutionShares = 0;
-  let coveredEtfs = 0;
+  // 与「大资金持仓」页共用同一份统一估算（缓存），保证两处数字始终一致
+  const unified = await getUnifiedLatest();
 
+  let totalValue = 0;
   for (const item of items) {
     if (item.latestValue !== null) totalValue += item.latestValue;
-    if (item.latestValue !== null && item.latestShares !== null && item.institutionRatio !== null) {
-      institutionValue += item.latestValue * item.institutionRatio;
-      institutionShares += item.latestShares * item.institutionRatio;
-      coveredEtfs += 1;
-    }
   }
+  const institutionValue = unified.institutionValue;
+  const institutionShares = unified.institutionShares;
+  const coveredEtfs = unified.coveredEtfs;
 
   const scenarios: NationalTeamEstimate["scenarios"] = [
     { key: "low", label: "保守 30%", ratio: 0.3 },
@@ -476,7 +476,7 @@ export async function loadEtfShares(): Promise<EtfSharesDto> {
   };
 
   const estimate: NationalTeamEstimate = {
-    asOfDate: calendar.at(-1) ?? null,
+    asOfDate: unified.date,
     totalValue,
     institutionValue,
     institutionShares,
@@ -493,9 +493,229 @@ export async function loadEtfShares(): Promise<EtfSharesDto> {
     "深市 ETF 仅能获取最新一日份额（深交所 ETF 列表），无历史日频数据，近 5/20 日净申购显示为 —。",
     "净申购金额 = 份额变化 × 当日收盘价，为近似值，实际按申赎清单价格成交。",
     `机构持有比例来自天天基金持有人结构（季报口径，最新 ${items.find((i) => i.institutionDate)?.institutionDate ?? "—"}）。`,
-    "国家队持仓为估算值，公式：Σ(总份额 × 机构持有比例 × 国家队占机构比例) × 最新价；比例可调整，不代表真实持仓。",
-    "ETF 分时密集大单信号：按 17 只宽基 ETF 当日分时成交额加权合成，权重为最新规模；公开接口无逐笔委托数据，属代理指标。",
+    `国家队持仓为估算值，与「大资金持仓」页同口径：沪市宽基 ETF，Σ(统一快照日份额 × 机构持有比例) × 当日收盘价，再乘国家队占机构比例；比例可调整，不代表真实持仓。`,
+    `ETF 分时密集大单信号：按 ${BROAD_ETFS.length} 只宽基 ETF 当日分时成交额加权合成，权重为最新规模；公开接口无逐笔委托数据，属代理指标。`,
   ];
 
   return { items, estimate, flow, intradaySignal, notes };
+}
+
+const MONTHLY_COUNT = 8;
+const WEEKLY_COUNT = 26;
+
+type UnifiedRow = { code6: string; ratio: number | null; closes: Map<string, number> };
+type UnifiedLatest = {
+  /** 统一快照日：最近一个有份额数据的交易日 */
+  date: string | null;
+  institutionValue: number;
+  institutionShares: number;
+  coveredEtfs: number;
+  allDates: string[];
+  rows: UnifiedRow[];
+};
+
+const UNIFIED_TTL = 10 * 60_000;
+let unifiedCache: CacheEntry<UnifiedLatest> | null = null;
+
+/**
+ * 统一估算核心（10 分钟缓存）：弹窗「国家队持仓估算」与「大资金持仓」序列共用同一份结果，
+ * 避免两条请求各自独立拉上游时因偶发限流覆盖的 ETF 数不同，导致数字不一致。
+ * 口径：沪市宽基 ETF，Σ(统一快照日份额 × 机构持有比例) × 当日收盘价。
+ */
+async function buildUnifiedLatest(): Promise<UnifiedLatest> {
+  const indexData = await fetchKline("1.510300", 280);
+  const allDates = indexData.points.map((p) => p.date);
+  if (allDates.length < 40) throw new Error("交易日历获取失败");
+
+  // 从最新交易日向前找最近一个有份额数据的交易日（最多回退 5 个）
+  let date: string | null = null;
+  let sse: Map<string, number> | null = null;
+  for (let i = allDates.length - 1; i >= 0 && allDates.length - i <= 5; i--) {
+    try {
+      const map = await fetchSseShares(allDates[i]);
+      if (map.size > 0) {
+        date = allDates[i];
+        sse = map;
+        break;
+      }
+    } catch {
+      // 继续向前回退
+    }
+  }
+
+  const shEtfs = BROAD_ETFS.filter((etf) => etf.thscode.endsWith(".SH"));
+  const [klineList, holders] = await Promise.all([
+    mapLimit(shEtfs, 6, async (etf) => {
+      const secid = toSecid(etf.thscode);
+      if (!secid) return null;
+      const data = await fetchKline(secid, 280);
+      return {
+        code6: etf.thscode.slice(0, 6),
+        closes: new Map(data.points.filter((p) => p.close !== null).map((p) => [p.date, p.close as number])),
+      };
+    }),
+    mapLimit(shEtfs, 1, (etf) => withRetry(() => fetchHolderRatio(etf.thscode.slice(0, 6)), 3, 500).catch(() => null)),
+  ]);
+
+  const rows: UnifiedRow[] = shEtfs.map((etf, i) => ({
+    code6: etf.thscode.slice(0, 6),
+    ratio: holders[i]?.ratio ?? null,
+    closes: klineList[i]?.closes ?? new Map<string, number>(),
+  }));
+
+  let institutionValue = 0;
+  let institutionShares = 0;
+  let coveredEtfs = 0;
+  if (sse && date) {
+    for (const row of rows) {
+      if (row.ratio === null) continue;
+      const wan = sse.get(row.code6);
+      const close = row.closes.get(date) ?? null;
+      if (wan === undefined || close === null) continue;
+      const shares = wan * 10_000;
+      institutionShares += shares * row.ratio;
+      institutionValue += shares * row.ratio * close;
+      coveredEtfs += 1;
+    }
+  }
+
+  return { date, institutionValue, institutionShares, coveredEtfs, allDates, rows };
+}
+
+async function getUnifiedLatest(): Promise<UnifiedLatest> {
+  if (unifiedCache && Date.now() - unifiedCache.at < UNIFIED_TTL) return unifiedCache.value;
+  const value = await buildUnifiedLatest();
+  unifiedCache = { at: Date.now(), value };
+  return value;
+}
+
+/** ISO 周标识，如 2026-W48 */
+function isoWeekKey(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  const day = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+/**
+ * 大资金单期持仓变化（周线 / 月线序列）。
+ * 取近 N 期各自最后一个交易日的上交所份额，
+ * 按大资金持仓 = Σ(份额 × 机构持有比例 × 假设比例) × 当日收盘价 逐期估算；
+ * 深市仅有最新份额快照，无法回溯历史，故序列仅覆盖沪市 ETF。
+ */
+export async function loadNationalTeamSeries(freq: NationalTeamFreq): Promise<NationalTeamSeriesDto> {
+  // 统一估算核心：与弹窗共用同一份机构比例、收盘价与最新一期数值（10 分钟缓存）
+  const unified = await getUnifiedLatest();
+  const allDates = unified.allDates;
+  const rows = unified.rows;
+
+  // 每期最后一个交易日；当期份额可能尚未披露，需向前回退
+  const periodMap = new Map<string, string>();
+  for (const date of allDates) periodMap.set(freq === "month" ? date.slice(0, 7) : isoWeekKey(date), date);
+  const count = freq === "month" ? MONTHLY_COUNT : WEEKLY_COUNT;
+  const periods = [...periodMap.entries()].slice(-count);
+  const lastPeriod = periods.at(-1)![0];
+
+  // 最后一期：优先采用统一估算的快照日（与弹窗完全一致），且需落在最后一期内
+  const lastPeriodDates = allDates
+    .filter((d) => (freq === "month" ? d.slice(0, 7) === lastPeriod : isoWeekKey(d) === lastPeriod))
+    .reverse()
+    .slice(0, 5);
+  const useUnifiedLast = unified.date !== null && unified.coveredEtfs > 0 && lastPeriodDates.includes(unified.date);
+  const resolvedLastDate = useUnifiedLast ? unified.date : null;
+
+  const periodEnds = periods.map(([key, date]) => (key === lastPeriod ? resolvedLastDate ?? date : date));
+
+  // 各期份额快照（统一估算已含最新一期，其余期间单独拉取）
+  const sseMaps = await mapLimit(periodEnds, 4, (date) =>
+    date === resolvedLastDate ? Promise.resolve(null) : fetchSseShares(date).catch(() => null),
+  );
+
+  const points: NationalTeamSeriesPoint[] = [];
+  let prevValue: number | null = null;
+  let prevShares: number | null = null;
+  let prevInstValue: number | null = null;
+  let lastCovered = 0;
+
+  periods.forEach(([key], idx) => {
+    const date = periodEnds[idx];
+    let instValue = 0;
+    let instShares = 0;
+    let covered = 0;
+
+    if (idx === periods.length - 1 && useUnifiedLast) {
+      // 最新一期直接采用统一估算结果
+      instValue = unified.institutionValue;
+      instShares = unified.institutionShares;
+      covered = unified.coveredEtfs;
+    } else {
+      const sse = sseMaps[idx];
+      if (sse) {
+        for (const row of rows) {
+          if (row.ratio === null) continue;
+          const wan = sse.get(row.code6);
+          const close = row.closes.get(date) ?? null;
+          if (wan === undefined || close === null) continue;
+          const shares = wan * 10_000;
+          instShares += shares * row.ratio;
+          instValue += shares * row.ratio * close;
+          covered += 1;
+        }
+      }
+    }
+
+    // 该期无任何份额数据（如期初首日尚未披露）则跳过，不产生空点
+    if (covered === 0) return;
+    const estimatedValue = instValue * DEFAULT_RATIO;
+    const estimatedShares = instShares * DEFAULT_RATIO;
+    points.push({
+      period: key,
+      label: freq === "month" ? key : date.slice(5),
+      date,
+      institutionValue: instValue,
+      institutionChange: prevInstValue !== null ? instValue - prevInstValue : null,
+      estimatedValue,
+      valueChange: prevValue !== null ? estimatedValue - prevValue : null,
+      estimatedShares,
+      sharesChange: prevShares !== null ? estimatedShares - prevShares : null,
+      coveredEtfs: covered,
+    });
+    prevValue = estimatedValue;
+    prevShares = estimatedShares;
+    prevInstValue = instValue;
+    lastCovered = covered;
+  });
+
+  const windowCount = freq === "month" ? 3 : 4;
+  const valid = points.filter((p) => p.valueChange !== null);
+  const changeWindow = {
+    label: freq === "month" ? "近3月累计变化" : "近4周累计变化",
+    value: valid.length > 0 ? valid.slice(-windowCount).reduce((acc, p) => acc + (p.valueChange ?? 0), 0) : null,
+  };
+
+  const unit = freq === "month" ? "月" : "周";
+  const notes = [
+    `${unit === "月" ? "月度" : "周度"}序列取近 ${points.length} 期各自最后一个交易日（${points[0]?.date ?? "—"} ~ ${points.at(-1)?.date ?? "—"}）的上交所份额。`,
+    `机构持仓 = Σ(份额 × 机构持有比例) × 当日收盘价，为季报披露口径；国家队持仓 = 机构持仓 × 假设比例（默认 50%），机构比例统一套用到历史期间。`,
+    "深市 ETF 仅有最新一日份额快照、无法回溯，序列仅覆盖沪市宽基 ETF；弹窗估算与序列共用同一份统一估算，口径完全一致。",
+    `期末持仓市值变化同时包含当${unit}申赎与净值（价格）变动，份额变化仅反映申赎。`,
+  ];
+
+  const last = points.at(-1) ?? null;
+
+  return {
+    freq,
+    asOfDate: last?.date ?? null,
+    ratioAssumption: DEFAULT_RATIO,
+    institutionValue: last?.institutionValue ?? null,
+    institutionLatestChange: last?.institutionChange ?? null,
+    estimatedValue: last?.estimatedValue ?? null,
+    latestChange: last?.valueChange ?? null,
+    changeWindow,
+    coveredEtfs: lastCovered,
+    points,
+    notes,
+  };
 }

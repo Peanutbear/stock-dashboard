@@ -37,7 +37,61 @@ function toNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
+// —— 全局限流与熔断（针对 push2/push2his 行情族接口，防止高频触发东财反爬封禁）——
+const EM_MAX_CONCURRENT = 3; // 最大并发
+const EM_MIN_INTERVAL_MS = 200; // 相邻请求发起的最小间隔
+const EM_BREAKER_THRESHOLD = 6; // 连续网络级失败次数，达到即熔断
+const EM_BREAKER_COOLDOWN_MS = 5 * 60_000; // 熔断冷却时长
+
+let emActive = 0;
+let emLastStart = 0;
+const emWaiters: (() => void)[] = [];
+let emConsecutiveFailures = 0;
+let emOpenUntil = 0;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function emAcquire(): Promise<void> {
+  while (emActive >= EM_MAX_CONCURRENT) {
+    await new Promise<void>((resolve) => emWaiters.push(resolve));
+  }
+  emActive += 1;
+  const gap = emLastStart + EM_MIN_INTERVAL_MS - Date.now();
+  if (gap > 0) await sleep(gap);
+  emLastStart = Date.now();
+}
+
+function emRelease(): void {
+  emActive -= 1;
+  emWaiters.shift()?.();
+}
+
+function emCheckBreaker(): void {
+  if (Date.now() < emOpenUntil) {
+    const minutes = Math.ceil((emOpenUntil - Date.now()) / 60_000);
+    throw new EastmoneyError(
+      `东方财富接口熔断中（连续 ${EM_BREAKER_THRESHOLD} 次连接失败），约 ${minutes} 分钟后自动重试`,
+    );
+  }
+}
+
+function emRecordSuccess(): void {
+  emConsecutiveFailures = 0;
+}
+
+function emRecordFailure(): void {
+  emConsecutiveFailures += 1;
+  if (emConsecutiveFailures >= EM_BREAKER_THRESHOLD) {
+    emOpenUntil = Date.now() + EM_BREAKER_COOLDOWN_MS;
+    emConsecutiveFailures = 0;
+  }
+}
+
+async function fetchJson<T>(url: string, depth = 0): Promise<T> {
+  emCheckBreaker();
+  await emAcquire();
   let res: Response;
   try {
     res = await fetch(url, {
@@ -46,12 +100,28 @@ async function fetchJson<T>(url: string): Promise<T> {
       signal: AbortSignal.timeout(15_000),
     });
   } catch {
+    emRecordFailure();
+    emRelease();
+    // 偶发连接重置：冷却期内自动重试（最多 3 次），避免单个请求失败导致整体计算失败
+    if (depth < 2 && Date.now() >= emOpenUntil) {
+      await sleep(800);
+      return fetchJson<T>(url, depth + 1);
+    }
     throw new EastmoneyError("无法连接东方财富数据接口，请检查网络");
   }
 
   if (!res.ok) {
+    if (res.status === 429 || res.status >= 500) emRecordFailure();
+    emRelease();
+    if (depth < 2 && (res.status === 429 || res.status >= 500)) {
+      await sleep(800);
+      return fetchJson<T>(url, depth + 1);
+    }
     throw new EastmoneyError(`东方财富接口返回 HTTP ${res.status}`, res.status === 429 ? 429 : 502);
   }
+
+  emRelease();
+  emRecordSuccess();
 
   try {
     return (await res.json()) as T;
@@ -129,8 +199,26 @@ export type KlinePoint = {
   turnoverRate: number | null;
 };
 
-/** 日 K 线（前复权） */
+/** 日 K 线（前复权）：东财优先，失败回退腾讯行情 */
 export async function fetchKline(
+  secid: string,
+  lmt = 250,
+): Promise<{ name: string | null; points: KlinePoint[] }> {
+  let primaryError: unknown;
+  try {
+    return await fetchKlineFromEastmoney(secid, lmt);
+  } catch (error) {
+    primaryError = error;
+  }
+  try {
+    const { fetchTencentKline } = await import("./tencent");
+    return await fetchTencentKline(secid, lmt);
+  } catch {
+    throw primaryError;
+  }
+}
+
+async function fetchKlineFromEastmoney(
   secid: string,
   lmt = 250,
 ): Promise<{ name: string | null; points: KlinePoint[] }> {
@@ -236,6 +324,8 @@ export async function searchTickers(keyword: string, limit = 10): Promise<Sugges
 export type TrendPoint = {
   date: string;
   time: string;
+  /** 该分钟最新价 */
+  price: number | null;
   /** 该分钟成交额，单位：元 */
   amount: number;
 };
@@ -269,6 +359,7 @@ export async function fetchTrends(
       return {
         date: stamp.slice(0, 10),
         time: stamp.slice(11, 16),
+        price: toNumber(parts[2]),
         amount: toNumber(parts[6]) ?? 0,
       };
     })
@@ -281,8 +372,33 @@ export async function fetchTrends(
   return value;
 }
 
-/** 实时快照（东财 push2） */
+/** 实时快照：东财 push2 → 腾讯实时 → 东财日线 → 分时，逐级回退 */
 export async function fetchQuote(secid: string): Promise<Quote> {
+  let primaryError: unknown;
+  try {
+    return await fetchQuoteFromPush2(secid);
+  } catch (error) {
+    primaryError = error;
+  }
+  try {
+    const { fetchTencentQuote } = await import("./tencent");
+    return await fetchTencentQuote(secid);
+  } catch {
+    // 继续尝试日线回退
+  }
+  try {
+    return await fetchQuoteFromKline(secid);
+  } catch {
+    // 继续尝试分时回退
+  }
+  try {
+    return await fetchQuoteFromTrends(secid);
+  } catch {
+    throw primaryError;
+  }
+}
+
+async function fetchQuoteFromPush2(secid: string): Promise<Quote> {
   const url =
     `https://push2.eastmoney.com/api/qt/stock/get?secid=${secid}` +
     `&fields=f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f168,f169,f170,f84,f85,f116,f117`;
@@ -320,5 +436,60 @@ export async function fetchQuote(secid: string): Promise<Quote> {
     floatShares: toNumber(d.f85),
     marketCap: toNumber(d.f116),
     floatCap: toNumber(d.f117),
+  };
+}
+
+/** push2 不可用时的回退：用 push2his 日线最近一根 K 线拼装快照（价格为最近收盘价） */
+async function fetchQuoteFromKline(secid: string): Promise<Quote> {
+  const data = await fetchKline(secid, 2);
+  const last = data.points.at(-1);
+  const prev = data.points.at(-2);
+  if (!last || last.close === null) throw new EastmoneyError("东方财富行情快照与日线回退均不可用");
+
+  const prevClose = prev?.close ?? null;
+  return {
+    name: data.name ?? null,
+    price: last.close,
+    prevClose,
+    open: last.open,
+    high: last.high,
+    low: last.low,
+    pctChg: last.pctChg === null ? null : last.pctChg / 100,
+    chg: last.chg,
+    volume: last.volume,
+    turnover: last.turnover,
+    turnoverRate: last.turnoverRate === null ? null : last.turnoverRate / 100,
+    amplitude: last.amplitude,
+    totalShares: null,
+    floatShares: null,
+    marketCap: null,
+    floatCap: null,
+  };
+}
+
+/** push2 与日线均不可用时的最终回退：用 trends2 分时最新价拼装快照 */
+async function fetchQuoteFromTrends(secid: string): Promise<Quote> {
+  const trends = await fetchTrends(secid);
+  const last = trends.points.at(-1);
+  if (!last || last.price === null) throw new EastmoneyError("东方财富行情快照各回退通道均不可用");
+  const prices = trends.points.map((p) => p.price).filter((p): p is number => p !== null);
+  const first = trends.points[0]?.price ?? prices[0] ?? null;
+  return {
+    name: trends.name ?? null,
+    price: last.price,
+    prevClose: first,
+    open: first,
+    high: prices.length > 0 ? Math.max(...prices) : null,
+    low: prices.length > 0 ? Math.min(...prices) : null,
+    pctChg: first ? (last.price - first) / first : null,
+    chg: first ? last.price - first : null,
+    volume: null,
+    turnover: trends.points.reduce((acc, p) => acc + p.amount, 0),
+    turnoverRate: null,
+    amplitude: null,
+    totalShares: null,
+    floatShares: null,
+    marketCap: null,
+    floatCap: null,
   };
 }
