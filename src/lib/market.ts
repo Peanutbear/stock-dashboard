@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import {
   EastmoneyError,
   dateToMs,
@@ -57,13 +59,65 @@ const DAYS = 120;
 const FLOW_TTL_MS = 60_000;
 const flowCache = new Map<string, { at: number; name: string | null; points: FundFlowPoint[] }>();
 
+/** 资金流历史落盘：东财封禁时回退到最近一次成功数据，保证日报与页面永不失败 */
+const FLOW_DISK_FILE = path.join(process.cwd(), ".data", "flow-history.json");
+type FlowDiskEntry = { name: string | null; points: FundFlowPoint[]; at: number };
+let flowDisk: Record<string, FlowDiskEntry> | null = null;
+
+function readFlowDisk(): Record<string, FlowDiskEntry> {
+  if (flowDisk) return flowDisk;
+  try {
+    flowDisk = existsSync(FLOW_DISK_FILE)
+      ? (JSON.parse(readFileSync(FLOW_DISK_FILE, "utf8")) as Record<string, FlowDiskEntry>)
+      : {};
+  } catch {
+    flowDisk = {};
+  }
+  return flowDisk;
+}
+
+function writeFlowDisk(secid: string, name: string | null, points: FundFlowPoint[]) {
+  const store = readFlowDisk();
+  const prev = store[secid];
+  const lastDate = points.at(-1)?.date ?? null;
+  // 数据未更新（同一交易日）时跳过写盘，避免高频刷新反复 IO
+  if (prev && prev.points.at(-1)?.date === lastDate) return;
+  store[secid] = { name, points, at: Date.now() };
+  try {
+    mkdirSync(path.dirname(FLOW_DISK_FILE), { recursive: true });
+    writeFileSync(FLOW_DISK_FILE, JSON.stringify(store), "utf8");
+  } catch {
+    // 写盘失败不影响主流程
+  }
+}
+
 async function getFlow(secid: string): Promise<{ name: string | null; points: FundFlowPoint[] }> {
   const hit = flowCache.get(secid);
   if (hit && Date.now() - hit.at < FLOW_TTL_MS) return hit;
-  const data = await fetchFundFlowKline(secid, DAYS);
-  const entry = { at: Date.now(), name: data.name, points: data.points };
-  flowCache.set(secid, entry);
-  return entry;
+  try {
+    const data = await fetchFundFlowKline(secid, DAYS);
+    const entry = { at: Date.now(), name: data.name, points: data.points };
+    flowCache.set(secid, entry);
+    writeFlowDisk(secid, data.name, data.points);
+    return entry;
+  } catch {
+    // 东财被封时回退新浪（全单净流入口径），再不行回退落盘的最近成功数据
+    try {
+      const { fetchSinaFlowKline } = await import("./sina");
+      const data = await fetchSinaFlowKline(secid, DAYS);
+      const entry = { at: Date.now(), name: data.name, points: data.points };
+      flowCache.set(secid, entry);
+      return entry;
+    } catch {
+      const saved = readFlowDisk()[secid];
+      if (saved?.points?.length) {
+        const entry = { at: Date.now(), name: saved.name, points: saved.points };
+        flowCache.set(secid, entry);
+        return entry;
+      }
+      throw new EastmoneyError("宽基ETF资金流获取失败（东财与备用源均不可用）");
+    }
+  }
 }
 
 function emptyBucket(value: number | null): CapitalBucket {
@@ -127,7 +181,7 @@ export async function loadEtfFlow(thscode?: string): Promise<EtfFlowDto> {
     if (!secid) throw new EastmoneyError(`无法识别 ETF 代码 ${thscode}`);
 
     const [flow, quote] = await Promise.all([
-      fetchFundFlowKline(secid, DAYS),
+      getFlow(secid),
       fetchQuote(secid).catch(() => null),
     ]);
 

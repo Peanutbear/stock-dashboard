@@ -28,7 +28,7 @@ export async function fetchTencentKline(
   lmt = 250,
 ): Promise<{ name: string | null; points: KlinePoint[] }> {
   const code = toTxCode(secid);
-  const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,${lmt},qfq`;
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param=${code},day,,,${lmt},qfq`;
   const res = await fetch(url, {
     headers: TX_HEADERS,
     cache: "no-store",
